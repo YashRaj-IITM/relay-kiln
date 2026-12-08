@@ -1,0 +1,8 @@
+node_modules
+.DS_Store
+dist
+.env
+# Never commit the server-only solution bank or handover research
+*SERVER_ONLY_BANK*.json
+RELEASE_BANK_CERTIFICATION.json
+.test-build
