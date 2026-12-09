@@ -1,4 +1,4 @@
-import { Glaze } from './parts';
+import { Glaze, LockMark } from './parts';
 
 export function Rules({ onClose }: { onClose: () => void }) {
   return (
@@ -11,21 +11,25 @@ export function Rules({ onClose }: { onClose: () => void }) {
       </div>
       <ol>
         <li>
-          <b>Heat:</b> each row must add up to its heat number. Rows <i>may</i> repeat glazes.
+          <b>Heat:</b> each row must add up to its heat target. Rows <i>may</i> repeat glazes.
         </li>
         <li>
-          <b>Columns:</b> every column holds <Glaze v={1} size="sm" /> <Glaze v={2} size="sm" />{' '}
-          <Glaze v={3} size="sm" /> <Glaze v={4} size="sm" /> exactly once.
+          <b>Columns:</b> every column holds <Glaze v={1} size="sm" /> <Glaze v={2} size="sm" /> <Glaze v={3} size="sm" />{' '}
+          <Glaze v={4} size="sm" /> exactly once.
         </li>
         <li>
-          <b>Contact:</b> every Cobalt <Glaze v={4} size="sm" /> must touch an Ash <Glaze v={1} size="sm" /> up, down, left or right — not diagonally.
+          <b>Contact:</b> every Cobalt <Glaze v={4} size="sm" /> must touch an Ash <Glaze v={1} size="sm" /> up, down, left, or right — not diagonally.
         </li>
         <li>
-          <b>Seam:</b> your left column meets the edge left by the last Redditor who fired. Each match is a seam spark ✦ worth +100. A legal tile always fires; sparks are the bonus.
+          <b>Seam:</b> your left column meets the edge left by the last Redditor. Each match draws a gold seam worth +100. Any legal tile fires; seams are the bonus.
         </li>
       </ol>
       <p className="rk-muted">
-        Your right column becomes the next player’s edge. Pick a glaze, tap a cell. 🔒 cells are fixed.
+        Your right column becomes the next player’s edge. Select a glaze, then tap a cell.{' '}
+        <span className="rk-inline-lock">
+          <LockMark />
+        </span>{' '}
+        cells are fixed anchors.
       </p>
     </section>
   );

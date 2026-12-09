@@ -137,6 +137,12 @@ const tileAsParent = (t: TileRecord): ParentInfo => ({
   finishedAtUTC: t.finishedAtUTC,
 });
 
+// A parent tile's board is a complete valid solution for today's puzzle. Before the viewer has
+// fired, expose only provenance + the inherited edge. The full board is revealed post-solve.
+// `board: []` keeps the ParentInfo shape (clients already render a non-4x4 board as unknown).
+export const redactParent = (p: ParentInfo): ParentInfo =>
+  p.kind === 'tile' ? { ...p, board: [] } : p;
+
 const baseToday = (ed: Edition): Omit<TodayResponse, 'mode' | 'parent'> => ({
   type: 'today',
   puzzleId: ed.puzzleId,
@@ -161,16 +167,16 @@ async function publish(deps: Deps, t: TileRecord): Promise<void> {
   }
 }
 
-async function ensurePublished(deps: Deps, t: TileRecord): Promise<void> {
-  const existing = await deps.store.get(keys(deps.scope).tile(t.day, t.id));
-  if (!existing) await publish(deps, t);
-  else {
-    // Tile stored but feed/kids may have been interrupted: zAdd is idempotent.
-    const k = keys(deps.scope);
-    const score = Date.parse(t.finishedAtUTC);
-    await deps.store.zAdd(k.feed(t.day), { member: t.id, score });
-    if (t.parentId !== HOUSE_ID)
-      await deps.store.zAdd(k.kids(t.day, t.parentId), { member: t.id, score });
+// Repair path for an already-committed receipt. Every step of publish() is idempotent
+// (same tile JSON, same zset member/score) and always re-applies expiry, so a zset that was
+// recreated by repair never lives without a TTL.
+async function tryPublish(deps: Deps, t: TileRecord): Promise<boolean> {
+  try {
+    await publish(deps, t);
+    return true;
+  } catch (error) {
+    console.error('relay publication failed; receipt is saved, will repair on retry', error);
+    return false;
   }
 }
 
@@ -206,22 +212,20 @@ export async function openToday(deps: Deps, uid: string | undefined): Promise<To
 
   const receipt = parseTile(await deps.store.get(k.receipt(ed.dayUTC, uid)));
   if (receipt) {
-    await ensurePublished(deps, receipt);
-    const attempt = parseAttempt(await deps.store.get(k.attempt(ed.dayUTC, uid)));
-    const parent: ParentInfo =
-      attempt && attempt.parent.id === receipt.parentId
-        ? attempt.parent
-        : receipt.parentId === HOUSE_ID
-          ? houseParent(ed)
-          : await parentFromTile(deps, ed.dayUTC, receipt);
-    return {
-      ...baseToday(ed),
-      mode: 'done',
-      parent,
-      receipt,
-      firedToday: await deps.store.zCard(k.feed(ed.dayUTC)),
-      childrenOfMine: await deps.store.zCard(k.kids(ed.dayUTC, receipt.id)),
-    };
+    // The receipt is committed; a failure below must not turn it into "unsaved".
+    const published = await tryPublish(deps, receipt);
+    const parent = await resolveDoneParent(deps, uid, receipt);
+    const done: TodayResponse = { ...baseToday(ed), mode: 'done', parent, receipt };
+    if (!published) done.relayPending = true;
+    if (!published)
+      done.notice = 'Your tile is saved. Linking it into today’s relay is still pending — it will be retried automatically.';
+    try {
+      done.firedToday = await deps.store.zCard(k.feed(ed.dayUTC));
+      done.childrenOfMine = await deps.store.zCard(k.kids(ed.dayUTC, receipt.id));
+    } catch {
+      // Counts are optional; omit rather than guess.
+    }
+    return done;
   }
 
   let attempt = parseAttempt(await deps.store.get(k.attempt(ed.dayUTC, uid)));
@@ -241,7 +245,22 @@ export async function openToday(deps: Deps, uid: string | undefined): Promise<To
     attempt = parseAttempt(await deps.store.get(k.attempt(ed.dayUTC, uid)));
     if (!attempt) throw new Error('Attempt could not be stored');
   }
-  return { ...baseToday(ed), mode: 'official', parent: attempt.parent, firedToday };
+  return { ...baseToday(ed), mode: 'official', parent: redactParent(attempt.parent), firedToday };
+}
+
+// Post-solve only: the full parent (including its board) for the receipt's own day.
+async function resolveDoneParent(deps: Deps, uid: string, receipt: TileRecord): Promise<ParentInfo> {
+  const ed = editionFor(new Date(`${receipt.day}T00:00:00Z`));
+  try {
+    const attempt = parseAttempt(await deps.store.get(keys(deps.scope).attempt(receipt.day, uid)));
+    if (attempt && attempt.parent.id === receipt.parentId) return attempt.parent;
+    if (receipt.parentId === HOUSE_ID) return houseParent(ed);
+    return await parentFromTile(deps, receipt.day, receipt);
+  } catch {
+    return receipt.parentId === HOUSE_ID
+      ? houseParent(ed)
+      : { kind: 'tile', id: receipt.parentId, edge: receipt.parentEdge, board: [], seam: 0, finishedAtUTC: '' };
+  }
 }
 
 async function parentFromTile(deps: Deps, day: string, child: TileRecord): Promise<ParentInfo> {
@@ -280,10 +299,7 @@ export async function finishOfficial(
 
   // Retry / lost-response path first, even after the UTC rollover.
   const prior = parseTile(await deps.store.get(k.receipt(day, uid)));
-  if (prior) {
-    await ensurePublished(deps, prior);
-    return { status: 200, body: { type: 'finish', saved: true, alreadySaved: true, receipt: prior } };
-  }
+  if (prior) return saved(deps, uid, prior, true);
 
   const ed = editionFor(deps.now());
   if (ed.practiceOnly) return err(409, 'not-official', 'No official kiln today. Practice only.');
@@ -312,13 +328,21 @@ export async function finishOfficial(
     score: fired.score,
     finishedAtUTC: now.toISOString(),
   };
+  // Throws here mean the save state is UNKNOWN (the route reports "could not confirm"; a retry
+  // returns the same receipt if it was written).
   await deps.store.set(k.receipt(day, uid), JSON.stringify(tile), { nx: true, expiration: expiry(deps) });
   const canonical = parseTile(await deps.store.get(k.receipt(day, uid)));
   if (!canonical) throw new Error('Receipt could not be confirmed');
-  await publish(deps, canonical);
+  return saved(deps, uid, canonical, canonical.id !== tile.id);
+}
+
+// From here the receipt is committed: report it as saved, and report relay publication truthfully.
+async function saved(deps: Deps, uid: string, receipt: TileRecord, alreadySaved: boolean): Promise<FinishOutcome> {
+  const published = await tryPublish(deps, receipt);
+  const parent = await resolveDoneParent(deps, uid, receipt);
   return {
     status: 200,
-    body: { type: 'finish', saved: true, alreadySaved: canonical.id !== tile.id, receipt: canonical },
+    body: { type: 'finish', saved: true, alreadySaved, receipt, published, parent },
   };
 }
 

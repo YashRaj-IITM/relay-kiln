@@ -47,6 +47,8 @@ export type TodayResponse = {
   firedToday?: number;
   // Exact number of committed tiles that inherited from the viewer's receipt.
   childrenOfMine?: number;
+  // done mode only: receipt is committed but linking it into the relay feed is still pending.
+  relayPending?: boolean;
   notice?: string;
 };
 
@@ -61,6 +63,10 @@ export type FinishResponse = {
   saved: true;
   alreadySaved: boolean;
   receipt: TileRecord;
+  // false: receipt is committed but linking it into the relay feed is pending (auto-retried).
+  published?: boolean;
+  // Full parent incl. board, revealed only after the viewer's tile is committed.
+  parent?: ParentInfo;
 };
 
 export type ErrorCode =

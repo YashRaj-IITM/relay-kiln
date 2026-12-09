@@ -71,7 +71,7 @@ api.post('/finish', async (c) => {
   } catch (error) {
     console.error('finish failed', error);
     return c.json<ErrorResponse>(
-      { type: 'error', code: 'storage', message: 'The kiln could not confirm your save. Your tile is NOT saved yet — retry.' },
+      { type: 'error', code: 'storage', message: 'The kiln could not confirm your save. Retry — if it was saved you will get the same receipt, never a duplicate.' },
       503
     );
   }

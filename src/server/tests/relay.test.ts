@@ -10,6 +10,7 @@ class MemStore implements Store {
   kv = new Map<string, string>();
   z = new Map<string, Map<string, number>>();
   writes = 0;
+  ttl = new Set<string>();
   failOn: ((op: string, key: string) => boolean) | undefined;
   private async tick(op: string, key: string) {
     await new Promise((r) => setImmediate(r));
@@ -28,6 +29,7 @@ class MemStore implements Store {
   }
   async zAdd(key: string, ...members: ZItem[]) {
     await this.tick('zAdd', key);
+    if (!this.z.has(key)) this.ttl.delete(key);
     const m = this.z.get(key) ?? new Map<string, number>();
     let added = 0;
     for (const { member, score } of members) {
@@ -52,6 +54,7 @@ class MemStore implements Store {
   }
   async expire(key: string) {
     await this.tick('expire', key);
+    if (this.z.has(key) || this.kv.has(key)) this.ttl.add(key);
   }
 }
 
@@ -243,25 +246,110 @@ void test('before the bank start: practice only, no official writes', async () =
   assert.equal(s.writes, 0);
 });
 
-void test('storage failure surfaces as an error, and a crash mid-publish is repaired on retry', async () => {
+void test('committed receipt stays saved when relay publication fails; retry repairs it', async () => {
   at('2026-12-08T14:00:00Z');
   const s = new MemStore();
   const d = mk(s);
   await openToday(d, 'crash');
   s.failOn = (op, key) => op === 'set' && key.includes(':tile:');
-  await assert.rejects(finishOfficial(d, 'crash', { puzzleId: PID, parentId: 'house', board: launch }));
-  // Receipt exists but nothing published: the tail must not expose it yet.
+  const first = ok(await finishOfficial(d, 'crash', { puzzleId: PID, parentId: 'house', board: launch }));
+  // Truthful: saved (receipt committed) but not yet published to the relay.
+  assert.equal(first.saved, true);
+  assert.equal(first.published, false);
+  assert.equal(first.alreadySaved, false);
+  assert.ok(s.kv.has(keys(SCOPE).receipt('2026-12-08', 'crash')));
+  // The tail must not expose an unpublished tile.
   assert.equal(await s.zCard(keys(SCOPE).feed('2026-12-08')), 0);
   const other = await openToday(d, 'other');
   assert.equal(other.parent.kind, 'house');
+  // Reopening while publication still fails: still 'done' with the same receipt, plus a pending notice.
+  const pending = await openToday(d, 'crash');
+  assert.equal(pending.mode, 'done');
+  assert.deepEqual(pending.receipt, first.receipt);
+  assert.match(pending.notice ?? '', /saved/i);
+  assert.equal(pending.relayPending, true);
+
   s.failOn = undefined;
   const r = ok(await finishOfficial(d, 'crash', { puzzleId: PID, parentId: 'house', board: launch }));
   assert.equal(r.alreadySaved, true);
+  assert.equal(r.published, true);
+  assert.deepEqual(r.receipt, first.receipt);
   assert.equal(await s.zCard(keys(SCOPE).feed('2026-12-08')), 1);
   const third = await openToday(d, 'third');
   assert.equal(third.parent.id, r.receipt.id);
+  const healed = await openToday(d, 'crash');
+  assert.equal(healed.notice, undefined);
+  assert.equal(healed.relayPending, undefined);
+});
 
+void test('unconfirmable receipt write throws (route reports unknown, not success)', async () => {
+  at('2026-12-08T14:30:00Z');
+  const s = new MemStore();
+  const d = mk(s);
+  await openToday(d, 'u1');
+  s.failOn = (op, key) => op === 'set' && key.includes(':receipt:');
+  await assert.rejects(finishOfficial(d, 'u1', { puzzleId: PID, parentId: 'house', board: launch }));
+  s.failOn = undefined;
   // Total storage outage on open throws (route converts to labelled unsaved practice).
   s.failOn = () => true;
   await assert.rejects(openToday(d, 'down'));
+});
+
+void test('repaired feed/kids zsets get an expiry even if recreated during recovery', async () => {
+  at('2026-12-08T15:00:00Z');
+  const s = new MemStore();
+  const d = mk(s);
+  await openToday(d, 'root');
+  const root = ok(await finishOfficial(d, 'root', { puzzleId: PID, parentId: 'house', board: launch })).receipt;
+  await openToday(d, 'kid');
+  const feed = keys(SCOPE).feed('2026-12-08');
+  const kids = keys(SCOPE).kids('2026-12-08', root.id);
+  // Tile record written, then crash before the zsets: simulate by failing zAdd and wiping zsets.
+  s.failOn = (op) => op === 'zAdd';
+  const f = ok(await finishOfficial(d, 'kid', { puzzleId: PID, parentId: root.id, board: childA }));
+  assert.equal(f.published, false);
+  s.z.delete(feed);
+  s.z.delete(kids);
+  s.ttl.delete(feed);
+  s.ttl.delete(kids);
+  s.failOn = undefined;
+  // Repair via reopen (done path).
+  const again = await openToday(d, 'kid');
+  assert.equal(again.mode, 'done');
+  assert.ok(s.z.get(feed)?.has(f.receipt.id));
+  assert.ok(s.z.get(kids)?.has(f.receipt.id));
+  assert.ok(s.ttl.has(feed), 'feed zset must have TTL after repair');
+  assert.ok(s.ttl.has(kids), 'kids zset must have TTL after repair');
+});
+
+void test('no complete parent solution board is exposed before the viewer fires', async () => {
+  at('2026-12-08T16:00:00Z');
+  const s = new MemStore();
+  const d = mk(s);
+  await openToday(d, 'p');
+  const parent = ok(await finishOfficial(d, 'p', { puzzleId: PID, parentId: 'house', board: launch })).receipt;
+  const boardJson = JSON.stringify(parent.board);
+
+  const child = await openToday(d, 'c');
+  assert.equal(child.mode, 'official');
+  assert.equal(child.parent.kind, 'tile');
+  assert.equal(child.parent.id, parent.id);
+  assert.deepEqual(child.parent.edge, parent.rightEdge);
+  assert.ok(child.parent.kind === 'tile' && child.parent.board.length === 0);
+  assert.ok(!JSON.stringify(child).includes(boardJson), 'official open leaks parent board');
+  // Reopen of the same pinned attempt is also redacted.
+  assert.ok(!JSON.stringify(await openToday(d, 'c')).includes(boardJson));
+  // Guest and pulse never carry tile boards.
+  assert.ok(!JSON.stringify(await openToday(d, undefined)).includes(boardJson));
+  // Pre-solve error responses carry no board either.
+  const bad = await finishOfficial(d, 'c', { puzzleId: PID, parentId: parent.id, board: [[1]] });
+  assert.ok(!JSON.stringify(bad.body).includes(boardJson));
+
+  // Post-solve: the full parent is revealed in the finish response and the done view.
+  const fin = ok(await finishOfficial(d, 'c', { puzzleId: PID, parentId: parent.id, board: childA }));
+  assert.ok(fin.parent?.kind === 'tile');
+  assert.deepEqual(fin.parent.kind === 'tile' && fin.parent.board, parent.board);
+  const done = await openToday(d, 'c');
+  assert.ok(done.parent.kind === 'tile' && done.parent.board.length === 4);
+  assert.deepEqual(done.parent.kind === 'tile' && done.parent.board, parent.board);
 });

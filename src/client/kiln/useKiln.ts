@@ -12,9 +12,50 @@ export type Phase = 'loading' | 'load-error' | 'play' | 'result';
 export type Save =
   | { kind: 'idle' }
   | { kind: 'saving' }
-  | { kind: 'saved'; receipt: TileRecord; alreadySaved: boolean }
+  // relayPending: receipt is committed (immutable) but not yet linked into today's relay.
+  | { kind: 'saved'; receipt: TileRecord; alreadySaved: boolean; relayPending: boolean }
   | { kind: 'practice'; seam: number; score: number; rightEdge: number[] }
-  | { kind: 'failed'; message: string; retryable: boolean; code?: string };
+  // uncertain: the request may or may not have committed a receipt. Retrying is safe (idempotent).
+  | { kind: 'failed'; message: string; retryable: boolean; uncertain: boolean; code?: string };
+
+export const RELAY_PENDING_NOTICE =
+  'Your tile is saved. Linking it into today’s relay is still pending — it is retried automatically when you reopen.';
+
+const UNCERTAIN_MESSAGE =
+  'We couldn’t confirm whether your tile was saved. Your glazes are kept. Retrying is safe — if it was saved you’ll get the same receipt, never a second one.';
+
+type FinishOutcome =
+  | { kind: 'ok'; data: FinishResponse }
+  | { kind: 'rejected'; data: ErrorResponse }
+  | { kind: 'unknown' };
+
+// Classifies the finish call. Only explicit 4xx rejections are definitive "not saved": the server
+// returns an existing receipt before any stale/parent/validation check, so a 4xx means no receipt.
+// Network errors, non-JSON bodies, 5xx and storage errors leave the commit status unknown.
+async function postFinish(body: FinishRequest): Promise<FinishOutcome> {
+  let res: Response;
+  try {
+    res = await fetch('/api/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    console.error('finish network error', e);
+    return { kind: 'unknown' };
+  }
+  let data: FinishResponse | ErrorResponse;
+  try {
+    data = await res.json();
+  } catch (e) {
+    console.error('finish unreadable response', res.status, e);
+    return { kind: 'unknown' };
+  }
+  if (data?.type === 'finish' && data.receipt) return { kind: 'ok', data };
+  if (data?.type === 'error' && res.status >= 400 && res.status < 500 && data.code !== 'storage')
+    return { kind: 'rejected', data };
+  return { kind: 'unknown' };
+}
 
 type Board = number[][];
 
@@ -75,7 +116,7 @@ export function useKiln() {
     if (data.mode === 'done' && data.receipt) {
       setPractice(false);
       setBoard(clone(data.receipt.board));
-      setSave({ kind: 'saved', receipt: data.receipt, alreadySaved: true });
+      setSave({ kind: 'saved', receipt: data.receipt, alreadySaved: true, relayPending: !!data.relayPending });
       setPhase('result');
     } else {
       setPractice(data.mode !== 'official');
@@ -184,40 +225,47 @@ export function useKiln() {
     setSave({ kind: 'saving' });
     setFiring(true);
     try {
-      const [res] = await Promise.all([
-        fetch('/api/finish', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }),
-        glow(),
-      ]);
-      const data: FinishResponse | ErrorResponse = await res.json();
-      if (data.type === 'finish') {
-        setSave({ kind: 'saved', receipt: data.receipt, alreadySaved: data.alreadySaved });
+      let [outcome] = await Promise.all([postFinish(body), glow()]);
+      if (outcome.kind === 'unknown') {
+        // One quiet idempotent retry resolves most transient failures to a definite answer.
+        await new Promise((r) => setTimeout(r, 1200));
+        outcome = await postFinish(body);
+      }
+      if (outcome.kind === 'ok') {
+        const data = outcome.data;
+        const relayPending = data.published === false;
+        setSave({ kind: 'saved', receipt: data.receipt, alreadySaved: data.alreadySaved, relayPending });
         setBoard(clone(data.receipt.board));
         try {
           localStorage.removeItem(draftKey(today.puzzleId, today.parent.id));
         } catch {
           /* ignore */
         }
-        setToday({ ...today, mode: 'done', receipt: data.receipt });
+        // The full parent (incl. its board) is only released by the server after this commit.
+        const next: TodayResponse = {
+          ...today,
+          mode: 'done',
+          receipt: data.receipt,
+          parent: data.parent ?? today.parent,
+          relayPending,
+        };
+        if (relayPending) next.notice = RELAY_PENDING_NOTICE;
+        else delete next.notice;
+        setToday(next);
+        setHistory([]);
         setPhase('result');
-      } else {
+      } else if (outcome.kind === 'rejected') {
+        const data = outcome.data;
         setSave({
           kind: 'failed',
           message: data.errors?.length ? `${data.message} ${data.errors[0]}` : data.message,
-          retryable: data.code === 'storage',
+          retryable: false,
+          uncertain: false,
           code: data.code,
         });
+      } else {
+        setSave({ kind: 'failed', message: UNCERTAIN_MESSAGE, retryable: true, uncertain: true, code: 'storage' });
       }
-    } catch (e) {
-      console.error('finish failed', e);
-      setSave({
-        kind: 'failed',
-        message: 'Network hiccup — your tile is NOT saved yet. Your glazes are kept; retry when ready.',
-        retryable: true,
-      });
     } finally {
       setFiring(false);
     }

@@ -1,7 +1,7 @@
 import './index.css';
 import './kiln/kiln.css';
 
-import { StrictMode, useState } from 'react';
+import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { GLAZES } from '../shared/rules';
 import type { Analysis } from '../shared/rules';
@@ -10,7 +10,7 @@ import type { Save } from './kiln/useKiln';
 import { Board } from './kiln/Board';
 import { Rules } from './kiln/Rules';
 import { Result } from './kiln/Result';
-import { Edge, Sparks } from './kiln/parts';
+import { EraseIcon, ResetIcon, Sparks, UndoIcon } from './kiln/parts';
 import { tileLabel } from './kiln/format';
 
 const ONBOARD_KEY = 'rk:onboarded:v1';
@@ -24,20 +24,22 @@ const seenRules = () => {
 };
 
 function guidance(a: Analysis, filledEditable: number): { tone: 'info' | 'warn' | 'ready'; text: string } {
-  if (filledEditable === 0)
-    return { tone: 'info', text: 'Pick a glaze below, then tap a cell. Try matching their edge in your left column.' };
   const dupCol = a.cols.findIndex((c) => c.state === 'dup');
-  if (dupCol >= 0) return { tone: 'warn', text: `Column ${dupCol + 1} repeats a glaze — each column needs all four once.` };
+  if (dupCol >= 0) return { tone: 'warn', text: `Column ${dupCol + 1} repeats a glaze.` };
   const over = a.rows.findIndex((r) => r.state === 'over');
-  if (over >= 0) return { tone: 'warn', text: `Row ${over + 1} is too hot — it can’t reach heat ${a.rows[over]?.target}.` };
+  if (over >= 0) return { tone: 'warn', text: `Row ${over + 1} is over heat ${a.rows[over]?.target}.` };
   const short = a.rows.findIndex((r) => r.state === 'short');
-  if (short >= 0) return { tone: 'warn', text: `Row ${short + 1} is too cool for heat ${a.rows[short]?.target}.` };
+  if (short >= 0) return { tone: 'warn', text: `Row ${short + 1} can’t reach heat ${a.rows[short]?.target}.` };
   const stranded = a.flags.some((row) => row.includes('cobalt-stranded'));
-  if (stranded) return { tone: 'warn', text: 'A Cobalt is boxed in with no Ash beside it. Cobalt must touch Ash (not diagonally).' };
-  if (a.legal) return { tone: 'ready', text: 'The tile is sound. Fire it!' };
-  if (a.complete && a.cobaltIssues) return { tone: 'warn', text: 'Every Cobalt needs an Ash directly beside it.' };
-  if (a.cobaltIssues) return { tone: 'info', text: 'Cobalt waiting for an Ash neighbor (up, down, left or right).' };
-  return { tone: 'info', text: 'Keep glazing. Rows may repeat; columns may not.' };
+  if (stranded) return { tone: 'warn', text: 'Cobalt (4) needs an Ash (1) beside it.' };
+  if (a.legal) return { tone: 'ready', text: 'Tile is sound — ready to fire.' };
+  if (a.complete && a.cobaltIssues) return { tone: 'warn', text: 'Every Cobalt (4) needs an Ash (1) beside it.' };
+  if (filledEditable === 0)
+    return { tone: 'info', text: 'Tap a glaze, then a cell. Left matches earn +100.' };
+  if (filledEditable < 4)
+    return { tone: 'info', text: 'Match left for +100. Hit row heats; keep columns 1–4 unique.' };
+  if (a.cobaltIssues) return { tone: 'info', text: 'Cobalt (4) needs an Ash (1) beside it (not diagonally).' };
+  return { tone: 'info', text: 'Rows may repeat glazes; columns may not.' };
 }
 
 function SaveBanner({ save, onRetry, onReload, onPractice }: { save: Save; onRetry: () => void; onReload: () => void; onPractice: () => void }) {
@@ -45,7 +47,7 @@ function SaveBanner({ save, onRetry, onReload, onPractice }: { save: Save; onRet
   const stale = save.code === 'stale' || save.code === 'no-attempt' || save.code === 'parent-mismatch';
   return (
     <div className="rk-status rk-status-error" role="alert">
-      <b>Not saved.</b> {save.message}
+      <b>{save.uncertain ? 'Save not confirmed.' : 'Not saved.'}</b> {save.message}
       <div className="rk-actions">
         {save.retryable && (
           <button type="button" className="rk-btn rk-btn-primary" onClick={onRetry}>
@@ -67,16 +69,33 @@ function SaveBanner({ save, onRetry, onReload, onPractice }: { save: Save; onRet
   );
 }
 
-function contactLabel(a: Analysis): string {
+function contactStatus(a: Analysis): { tone: 'ok' | 'pending' | 'warn'; text: string } {
   const stranded = a.flags.flat().filter((f) => f === 'cobalt-stranded').length;
-  if (stranded) return `${stranded} ✕`;
-  if (a.cobaltIssues) return '…';
-  return '✓';
+  if (stranded) return { tone: 'warn', text: `${stranded} blocked` };
+  if (a.cobaltIssues) return { tone: a.complete ? 'warn' : 'pending', text: 'needs Ash' };
+  return { tone: 'ok', text: '✓' };
 }
 
 export const App = () => {
   const k = useKiln();
   const [showRules, setShowRules] = useState(() => !seenRules());
+  const [firedThisSession, setFiredThisSession] = useState(false);
+  const setGlaze = k.setGlaze;
+  const playPhase = k.phase === 'play';
+
+  useEffect(() => {
+    if (!playPhase) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
+        setGlaze(Number(e.key));
+      } else if (e.key === '0' || e.key === 'Backspace' || e.key === 'Delete') {
+        setGlaze(0);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [playPhase, setGlaze]);
 
   const closeRules = () => {
     setShowRules(false);
@@ -92,13 +111,25 @@ export const App = () => {
     setTimeout(() => document.getElementById('rk-rules-title')?.scrollIntoView({ block: 'center' }), 30);
   };
 
+  const handleFire = () => {
+    setFiredThisSession(true);
+    void k.fire();
+  };
+
+  const handleReload = () => {
+    setFiredThisSession(false);
+    void k.reload();
+  };
+
   if (k.phase === 'loading' || !k.today) {
     if (k.phase === 'load-error')
       return (
         <main className="rk-app rk-center-screen">
           <h1 className="rk-title">Relay Kiln</h1>
-          <p className="rk-status rk-status-error" role="alert">{k.loadError}</p>
-          <button type="button" className="rk-btn rk-btn-primary" onClick={() => void k.reload()}>
+          <p className="rk-status rk-status-error" role="alert">
+            {k.loadError}
+          </p>
+          <button type="button" className="rk-btn rk-btn-primary" onClick={handleReload}>
             Try again
           </button>
         </main>
@@ -106,7 +137,7 @@ export const App = () => {
     return (
       <main className="rk-app rk-center-screen" aria-busy="true">
         <div className="rk-kiln-door" aria-hidden="true" />
-        <p className="rk-muted">Warming the kiln…</p>
+        <p className="rk-muted rk-small">Warming the kiln…</p>
       </main>
     );
   }
@@ -117,6 +148,7 @@ export const App = () => {
   const filledEditable = k.board.reduce((n, row, r) => n + row.filter((v, c) => v !== 0 && !k.isAnchor(r, c)).length, 0);
   const g = a ? guidance(a, filledEditable) : null;
   const rulesVisible = showRules && k.phase === 'play';
+  const contact = a ? contactStatus(a) : { tone: 'ok' as const, text: '✓' };
 
   const modeBadge = k.practice
     ? t.mode === 'guest'
@@ -124,122 +156,125 @@ export const App = () => {
       : 'Practice · unsaved'
     : t.mode === 'done'
       ? 'Fired · saved'
-      : 'Official · 1 firing today';
+      : 'Official · One attempt daily';
 
   return (
-    <main className="rk-app">
+    <main className={`rk-app ${k.phase === 'play' ? 'rk-app-play' : ''}`}>
       <header className="rk-header">
-        <div>
+        <div className="rk-title-block">
           <h1 className="rk-title">Relay Kiln</h1>
-          <p className="rk-tag">Fire your tile. Pass the pattern.</p>
-        </div>
-        <div className="rk-header-right">
           <span className="rk-date">
             {t.editionNumber > 0 ? `No. ${t.editionNumber} · ` : ''}
             {date} UTC
           </span>
-          <button type="button" className="rk-link" onClick={() => (rulesVisible ? closeRules() : openRules())} aria-expanded={rulesVisible}>
-            {rulesVisible ? 'Hide rules' : 'Rules'}
-          </button>
         </div>
+        <button type="button" className="rk-link" onClick={() => (rulesVisible ? closeRules() : openRules())} aria-expanded={rulesVisible}>
+          {rulesVisible ? 'Hide rules' : 'Rules'}
+        </button>
       </header>
 
-      {t.notice && <p className="rk-status rk-status-practice" role="status">{t.notice}</p>}
+      {t.notice && k.phase !== 'result' && (
+        <p className="rk-status rk-status-practice" role="status">
+          {t.notice}
+        </p>
+      )}
 
       <section className="rk-neighbor" aria-label="Your neighbor">
-        <div>
-          <span className="rk-muted">Your neighbor</span>
-          <b>{t.parent.kind === 'house' ? 'House seed' : `${tileLabel(t.parent.id)} · a real Redditor`}</b>
-          {t.parent.kind === 'house' && (
-            <span className="rk-muted rk-small">
-              {t.mode === 'guest'
-                ? 'Guests always start from the House.'
-                : t.mode === 'done'
-                  ? 'You opened today’s relay from the House edge.'
-                  : t.mode === 'practice'
-                    ? 'Practice uses the House edge.'
-                    : 'Nobody has fired here today yet — you open the relay.'}
-            </span>
-          )}
+        <div className="rk-neighbor-left">
+          <span className="rk-kicker-label">Neighbor</span>
+          <span className="rk-neighbor-name">
+            {t.parent.kind === 'house' ? 'House seed' : `${tileLabel(t.parent.id)} · Redditor`}
+          </span>
+          {k.phase === 'play' && <span className="rk-relay-cue">· Match left. Pass right.</span>}
         </div>
-        <Edge edge={t.parent.edge} label="Their edge" />
+        <span className={`rk-mode-note ${k.practice ? 'rk-mode-practice' : 'rk-mode-official'}`}>{modeBadge}</span>
       </section>
 
-      <span className={`rk-badge ${k.practice ? 'rk-badge-practice' : 'rk-badge-official'}`}>{modeBadge}</span>
-
       {k.phase === 'result' && (k.save.kind === 'saved' || k.save.kind === 'practice') ? (
-        <Result today={t} board={k.board} save={k.save} onPractice={k.startPractice} />
+        <Result today={t} board={k.board} save={k.save} onPractice={k.startPractice} countIsStale={firedThisSession} />
       ) : (
         a && (
           <>
-            <Board
-              board={k.board}
-              rowTargets={t.rowTargets}
-              parentEdge={t.parent.edge}
-              analysis={a}
-              isAnchor={k.isAnchor}
-              onPlace={k.place}
-              firing={k.firing}
-              disabled={k.save.kind === 'saving'}
-              hintFirstMove={filledEditable === 0}
-            />
+            <div className="rk-workbench">
+              <div className="rk-workbench-board">
+                <Board
+                  board={k.board}
+                  rowTargets={t.rowTargets}
+                  parentEdge={t.parent.edge}
+                  analysis={a}
+                  isAnchor={k.isAnchor}
+                  onPlace={k.place}
+                  firing={k.firing}
+                  disabled={k.save.kind === 'saving'}
+                  hintFirstMove={filledEditable === 0}
+                />
+              </div>
 
-            <div className="rk-meter" aria-live="polite">
-              <span>Heat {a.rowsOk}/4</span>
-              <span>Columns {a.colsOk}/4</span>
-              <span>Contact {contactLabel(a)}</span>
-              <span className="rk-meter-seam">
-                Seam <Sparks seam={a.seam} />
-              </span>
-            </div>
+              <div className="rk-workbench-controls">
+                <div className="rk-meter" aria-live="polite">
+                  <span className={`rk-meter-item rk-meter-item-${contact.tone}`}>
+                    <span>Cobalt–Ash</span>
+                    <span className="rk-meter-val">{contact.text}</span>
+                  </span>
+                  <span className="rk-meter-item">
+                    <span>Seam (+100)</span>
+                    <Sparks seam={a.seam} />
+                  </span>
+                </div>
 
-            {g && <p className={`rk-guide rk-guide-${g.tone}`}>{g.text}</p>}
+                {g && <p className={`rk-guide rk-guide-${g.tone}`}>{g.text}</p>}
 
-            <div className="rk-tray" role="radiogroup" aria-label="Glaze">
-              {GLAZES.map((gl) => (
+                <div className="rk-tray" role="radiogroup" aria-label="Glaze">
+                  {GLAZES.map((gl) => (
+                    <button
+                      key={gl.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={k.glaze === gl.value}
+                      className={`rk-glaze rk-g${gl.value} ${k.glaze === gl.value ? 'rk-selected' : ''}`}
+                      onClick={() => k.setGlaze(gl.value)}
+                    >
+                      <span className="rk-glaze-num">{gl.value}</span>
+                      <span className="rk-glaze-name">{gl.name}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="rk-tools">
+                  <button
+                    type="button"
+                    className={`rk-tool-btn ${k.glaze === 0 ? 'rk-selected-tool' : ''}`}
+                    aria-pressed={k.glaze === 0}
+                    onClick={() => k.setGlaze(0)}
+                  >
+                    <EraseIcon />
+                    <span>Erase</span>
+                  </button>
+                  <button type="button" className="rk-tool-btn" onClick={k.undo} disabled={!k.canUndo}>
+                    <UndoIcon />
+                    <span>Undo</span>
+                  </button>
+                  <button type="button" className="rk-tool-btn" onClick={k.reset} disabled={filledEditable === 0}>
+                    <ResetIcon />
+                    <span>Reset</span>
+                  </button>
+                </div>
+
+                <SaveBanner save={k.save} onRetry={handleFire} onReload={handleReload} onPractice={k.continuePracticeHere} />
+
                 <button
-                  key={gl.value}
                   type="button"
-                  role="radio"
-                  aria-checked={k.glaze === gl.value}
-                  className={`rk-glaze rk-g${gl.value} ${k.glaze === gl.value ? 'rk-selected' : ''}`}
-                  onClick={() => k.setGlaze(gl.value)}
+                  className="rk-fire"
+                  disabled={!a.legal || k.firing || k.save.kind === 'saving'}
+                  onClick={handleFire}
                 >
-                  <span className="rk-glaze-num">{gl.value}</span>
-                  <span className="rk-glaze-name">{gl.name}</span>
+                  {k.firing ? 'Firing…' : k.practice ? 'Fire practice tile' : 'Fire tile'}
+                  <span className="rk-fire-sub">
+                    {a.legal ? `${600 + 100 * a.seam} pts${k.practice ? ' · unsaved' : ' · daily attempt'}` : 'Fill a legal 4×4 tile to fire'}
+                  </span>
                 </button>
-              ))}
+              </div>
             </div>
-            <div className="rk-tools">
-              <button
-                type="button"
-                className={`rk-btn ${k.glaze === 0 ? 'rk-selected-tool' : ''}`}
-                aria-pressed={k.glaze === 0}
-                onClick={() => k.setGlaze(0)}
-              >
-                Erase
-              </button>
-              <button type="button" className="rk-btn" onClick={k.undo} disabled={!k.canUndo}>
-                Undo
-              </button>
-              <button type="button" className="rk-btn" onClick={k.reset} disabled={filledEditable === 0}>
-                Reset
-              </button>
-            </div>
-
-            <SaveBanner save={k.save} onRetry={() => void k.fire()} onReload={() => void k.reload()} onPractice={k.continuePracticeHere} />
-
-            <button
-              type="button"
-              className="rk-fire"
-              disabled={!a.legal || k.firing || k.save.kind === 'saving'}
-              onClick={() => void k.fire()}
-            >
-              {k.firing ? 'Firing…' : k.practice ? 'Fire practice tile' : 'Fire tile'}
-              <span className="rk-fire-sub">
-                {a.legal ? `${600 + 100 * a.seam} pts${k.practice ? ' · unsaved' : ' · final for today'}` : 'complete a legal tile to fire'}
-              </span>
-            </button>
 
             {rulesVisible && <Rules onClose={closeRules} />}
           </>
