@@ -2,7 +2,13 @@ node_modules
 .DS_Store
 dist
 .env
-# Never commit the server-only solution bank or handover research
+.env.*
+# Never commit the server-only solution bank, handover research, or local demo tools
 *SERVER_ONLY_BANK*.json
 RELEASE_BANK_CERTIFICATION.json
+tools/demo-assistant.mjs
+*.mp4
+*.mov
+*.webm
 .test-build
+*.tsbuildinfo
